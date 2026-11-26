@@ -537,11 +537,13 @@ def get_internal_users_filter_join_sql(exclude_internal: bool = True, table_alia
 
 
 def get_monthly_activity_retention_triangle() -> pd.DataFrame:
-    """Calendar-month retention triangle from activity logs (external users).
+    """Calendar-month retention triangle from earned active days (external users).
 
-    Cohort = month of first logged activity (America/Sao_Paulo).
-    Month 0 is 100% by definition. Later months are the share of the original
-    cohort with ≥1 activity completion in that calendar month. Incomplete
+    Cohort = month of the first earned active day (America/Sao_Paulo).
+    An active day is any row in active_day_credits (a logged activity, or a
+    protein or weigh-in that earned a day). Several credits on one date count
+    once. Month 0 is 100% by definition. Later months are the share of the
+    original cohort with ≥1 earned active day in that calendar month. Incomplete
     current month is excluded (except Month 0 for this month's cohort).
     Missing return months are filled with 0%.
     """
@@ -549,10 +551,10 @@ def get_monthly_activity_retention_triangle() -> pd.DataFrame:
     query = f"""
 WITH activity_days AS (
   SELECT DISTINCT
-    uah.user_id,
-    (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
-  FROM user_activities_history uah
-  JOIN users u ON u.id = uah.user_id
+    c.user_id,
+    (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
+  FROM active_day_credits c
+  JOIN users u ON u.id = c.user_id
   WHERE u.waid NOT IN ('{internal_waids_str}')
 ),
 user_cohort AS (
@@ -624,22 +626,23 @@ ORDER BY cm.cohort_month, cm.month_offset
 
 
 def get_weekly_activity_retention_curves() -> pd.DataFrame:
-    """Weekly age-based retention from activity logs (external users).
+    """Weekly age-based retention from earned active days (external users).
 
-    Cohort = ISO week of first logged activity (America/Sao_Paulo).
-    Week N = share of the original cohort with ≥1 activity in days [7N, 7N+6]
-    after first activity. Week 0 is 100% by definition. A week is included
-    only after every user in the cohort has had that week fully elapse.
+    Cohort = ISO week of the first earned active day (America/Sao_Paulo).
+    An active day is any row in active_day_credits. Several credits on one
+    date count once. Week N = share of the original cohort with ≥1 earned
+    active day in days [7N, 7N+6] after the first. Week 0 is 100% by definition.
+    A week is included only after every user in the cohort has had that week fully elapse.
     Missing weeks are filled with 0%.
     """
     internal_waids_str = "', '".join(load_internal_users())
     query = f"""
 WITH activity_days AS (
   SELECT DISTINCT
-    uah.user_id,
-    (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
-  FROM user_activities_history uah
-  JOIN users u ON u.id = uah.user_id
+    c.user_id,
+    (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
+  FROM active_day_credits c
+  JOIN users u ON u.id = c.user_id
   WHERE u.waid NOT IN ('{internal_waids_str}')
 ),
 user_first AS (
@@ -929,8 +932,11 @@ SELECT
 def get_dau_metrics(exclude_internal: bool = True) -> pd.DataFrame:
     """
     Daily Active Users (DAU) for Quick Insights.
-    Active = distinct users with ≥1 activity completion (user_activities_history) on that day.
-    MAU = distinct users with ≥1 activity completion in the rolling 30-day window ending on that day.
+    Active = distinct external users who earned ≥1 active day that São Paulo date.
+    An active day is any row in active_day_credits (a logged activity, or a
+    protein or weigh-in with earned_active_day). Several credits on one date
+    count once.
+    MAU = distinct users with ≥1 such day in the rolling 30-day window ending on that day.
 
     Returns three row_types in one DataFrame:
       'daily'       — last 14 days (for last-7d vs prev-7d metric comparison)
@@ -950,11 +956,11 @@ base_users AS (
 ),
 activity_events AS (
   SELECT DISTINCT
-    uah.user_id,
-    (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS d
-  FROM user_activities_history uah
-  JOIN base_users bu ON bu.id = uah.user_id
-  WHERE (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date
+    c.user_id,
+    (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS d
+  FROM active_day_credits c
+  JOIN base_users bu ON bu.id = c.user_id
+  WHERE (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date
         BETWEEN (now() AT TIME ZONE 'America/Sao_Paulo')::date - 113
             AND (now() AT TIME ZONE 'America/Sao_Paulo')::date - 1
 ),
@@ -1197,8 +1203,10 @@ def attach_openrouter_cost_per_mau(df: pd.DataFrame) -> pd.DataFrame:
 @st.cache_data(ttl=300)
 def get_north_star_weekly_metrics(exclude_internal: bool = True) -> pd.DataFrame:
     """
-    Weekly North Star metric: % of onboarded users who logged 2+ active days
-    in their first 7D (days 0-7 from onboarding completion).
+    Weekly North Star metric: % of onboarded users who earned 2+ active days
+    in their first 7D (São Paulo days 0-7 from onboarding completion).
+    An active day is any active_day_credits row. Several credits on one date
+    count once.
     """
     internal_waids = load_internal_users() if exclude_internal else []
     internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
@@ -1227,13 +1235,13 @@ user_first_7d AS (
     o.id,
     o.d0,
     date_trunc('week', o.d0)::date AS week_start,
-    COUNT(DISTINCT (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date) FILTER (
-      WHERE uah.completed_at >= o.onboarded_at
-        AND (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN o.d0 AND o.d0 + 7
+    COUNT(DISTINCT (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date) FILTER (
+      WHERE c.completed_at >= o.onboarded_at
+        AND (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN o.d0 AND o.d0 + 7
     ) AS active_days_first_7d
   FROM onboarded o
-  LEFT JOIN user_activities_history uah
-    ON uah.user_id = o.id
+  LEFT JOIN active_day_credits c
+    ON c.user_id = o.id
   GROUP BY o.id, o.d0
 ),
 bounds AS (
@@ -1287,11 +1295,14 @@ def get_quick_insights_engagement_table(exclude_internal: bool = True) -> pd.Dat
     (7d cost / 7 * days in current month) / MAU. The row is filled in Python
     after this query, in attach_openrouter_cost_per_mau.
 
-    Retention (first-activity definition): among onboarded external users who
-    completed a first activity and have matured into the window.
-    - 1D: second activity within 24 hours of first
-    - 7D: second activity within 7 days of first
-    - 14D / 30D / 60D / 90D: any subsequent activity after day 14 / 30 / 60 / 90 from first
+    Retention (first active day): among onboarded external users who earned a
+    first active day and have matured into the window. An active day is one
+    São Paulo date with any active_day_credits row on or after onboarded at.
+    Credits on the same date collapse to the earliest completed_at, so a bonus
+    on the same day as a workout is not a return.
+    - 1D: another active day within 24 hours of the first
+    - 7D: another active day within 7 days of the first
+    - 14D / 30D / 60D / 90D: any later active day after day 14 / 30 / 60 / 90 from the first
     """
     internal_waids = load_internal_users() if exclude_internal else []
     internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
@@ -1329,11 +1340,14 @@ onboarded AS (
   GROUP BY u.id, u.waid
 ),
 activities AS (
-  SELECT uah.user_id, uah.completed_at,
-         (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
-  FROM user_activities_history uah
-  JOIN onboarded o ON o.id = uah.user_id
-  WHERE uah.completed_at >= o.onboarded_at
+  SELECT
+    c.user_id,
+    (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date,
+    MIN(c.completed_at) AS completed_at
+  FROM active_day_credits c
+  JOIN onboarded o ON o.id = c.user_id
+  WHERE c.completed_at >= o.onboarded_at
+  GROUP BY 1, 2
 ),
 user_messages AS (
   SELECT
@@ -1646,11 +1660,12 @@ onboarded AS (
     GROUP BY u.id
 ),
 activities AS (
-    SELECT uah.user_id,
-           (uah.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
-    FROM user_activities_history uah
-    JOIN onboarded o ON o.id = uah.user_id
-    WHERE uah.completed_at >= o.onboarded_at
+    SELECT DISTINCT
+           c.user_id,
+           (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
+    FROM active_day_credits c
+    JOIN onboarded o ON o.id = c.user_id
+    WHERE c.completed_at >= o.onboarded_at
 ),
 daily_mau AS (
     SELECT d.period, d.local_date, COUNT(DISTINCT a.user_id) AS mau
@@ -4932,6 +4947,10 @@ if selected_section == "📊 Quick Insights":
             st.warning(f"Could not load Meta messaging cost: {_meta_err}")
 
     st.markdown("#### North Star")
+    st.caption(
+        "Share of users who onboarded that week and earned 2+ active days in days 0–7. "
+        "An active day is a workout, protein credit, or weigh-in; several credits on one date count once."
+    )
     try:
         _ns_df = get_north_star_weekly_metrics(exclude_internal)
     except Exception as _ns_err:
@@ -5045,10 +5064,11 @@ if selected_section == "📊 Quick Insights":
             "LLM cost/MAU = (7-day OpenRouter letz-prod spend ÷ 7 × days in the current month) ÷ the MAU row above. "
             "Meta messaging cost/MAU uses that same formula on outbound coach messages: "
             "marketing templates at $0.0625, utility templates and service messages at $0.0068. "
-            "Retention: among users who completed a first activity and had enough time to mature into the "
-            "window. 1D counts a second activity within 24 hours of the first; "
-            "7D counts a second activity within 7 days of the first; "
-            "14D / 30D / 60D / 90D count any subsequent activity after day 14 / 30 / 60 / 90. External users only."
+            "Retention: among users who earned a first active day and had enough time to mature into the "
+            "window. An active day is a logged activity or a protein or weigh-in credit, and credits on the "
+            "same local day count once. 1D counts another active day within 24 hours of the first; "
+            "7D counts another active day within 7 days of the first; "
+            "14D / 30D / 60D / 90D count any later active day after day 14 / 30 / 60 / 90. External users only."
         )
     else:
         st.info("No engagement comparison data available yet.")
@@ -5072,7 +5092,7 @@ if selected_section == "📊 Quick Insights":
 
     # ── 3. DAU daily comparison + DAU/MAU trend ──────────────────────────────
     st.markdown("#### 📈 DAU — last 7d vs previous 7d")
-    st.caption("Distinct external users completing ≥1 activity per local day. Aligned by weekday across the two 7-day periods.")
+    st.caption("Distinct external users who earned ≥1 active day per local day (activity, protein, or weigh-in; one count if several land on the same day). Aligned by weekday across the two 7-day periods.")
     if len(_dau_daily) >= 14:
         try:
             import altair as alt
@@ -7009,9 +7029,10 @@ if selected_section == "📈 User Retention":
 
     st.markdown("### Cohort retention")
     st.caption(
-        "Action = logged activity (`user_activities_history`). Cohort = first activity date "
-        "in America/Sao_Paulo. Retention is the share of the original cohort that logs ≥1 "
-        "activity in that period. Period 0 is 100% by definition. Incomplete periods are "
+        "Action = an earned active day (`active_day_credits`: a logged activity, or a protein "
+        "or weigh-in that earned a day; several credits on one date count once). Cohort = first "
+        "active-day date in America/Sao_Paulo. Retention is the share of the original cohort with "
+        "≥1 earned active day in that period. Period 0 is 100% by definition. Incomplete periods are "
         "excluded. Internal users are excluded."
     )
 
@@ -7076,7 +7097,7 @@ if selected_section == "📈 User Retention":
                 .encode(
                     x=alt.X(
                         "month_offset:O",
-                        title="Months since first activity month",
+                        title="Months since first active month",
                     ),
                     y=alt.Y(
                         "cohort_label:N",
@@ -7184,7 +7205,7 @@ if selected_section == "📈 User Retention":
                     alt.Chart(curves)
                     .mark_line(point=True)
                     .encode(
-                        x=alt.X("week_offset:Q", title="Weeks since first activity"),
+                        x=alt.X("week_offset:Q", title="Weeks since first active day"),
                         y=alt.Y(
                             "retention_pct:Q",
                             title="Retention %",
@@ -7219,7 +7240,7 @@ if selected_section == "📈 User Retention":
                 alt.Chart(agg)
                 .mark_line(point=True)
                 .encode(
-                    x=alt.X("week_offset:Q", title="Weeks since first activity"),
+                    x=alt.X("week_offset:Q", title="Weeks since first active day"),
                     y=alt.Y(
                         "retention_pct:Q",
                         title="Retention %",
