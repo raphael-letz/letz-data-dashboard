@@ -1201,12 +1201,20 @@ def attach_openrouter_cost_per_mau(df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
-def get_north_star_weekly_metrics(exclude_internal: bool = True) -> pd.DataFrame:
+def get_partner_weekly_metrics(exclude_internal: bool = True) -> pd.DataFrame:
     """
-    Weekly North Star metric: % of onboarded users who earned 2+ active days
-    in their first 7D (São Paulo days 0-7 from onboarding completion).
-    An active day is any active_day_credits row. Several credits on one date
+    Week-on-week funnel for partnership tags on users.tags:
+    valesaude, microbiome, panvel.
+
+    Windows are the last 7 completed São Paulo days and the 7 days before.
+    Today is excluded.
+
+    New users: account created in the window.
+    Onboarded: onboarding flow completed in the window.
+    First Activity: first active day falls in the window. An active day is any
+    active_day_credits row on or after onboarding. Several credits on one date
     count once.
+    DAU: average distinct active users per day across the 7 days in the window.
     """
     internal_waids = load_internal_users() if exclude_internal else []
     internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
@@ -1217,60 +1225,125 @@ WITH internal_waids AS (
 params AS (
   SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date AS today_sp
 ),
-onboarded AS (
-  SELECT
-    u.id,
-    MIN(acf.updated_at) AS onboarded_at,
-    (MIN(acf.updated_at) AT TIME ZONE 'America/Sao_Paulo')::date AS d0
+windows AS (
+  SELECT 'current'::text AS period, today_sp - 7 AS start_d, today_sp - 1 AS end_d
+  FROM params
+  UNION ALL
+  SELECT 'previous', today_sp - 14, today_sp - 8
+  FROM params
+),
+partners AS (
+  SELECT *
+  FROM (VALUES
+    ('valesaude', 'Vale Saúde', 1),
+    ('microbiome', 'Microbiome', 2),
+    ('panvel', 'Panvel', 3)
+  ) AS t(tag, label, partner_order)
+),
+tagged AS (
+  SELECT u.id, u.created_at, ut.tag
   FROM users u
+  CROSS JOIN LATERAL jsonb_array_elements_text(
+    CASE WHEN jsonb_typeof(u.tags) = 'array' THEN u.tags ELSE '[]'::jsonb END
+  ) AS ut(tag)
+  JOIN partners p ON p.tag = ut.tag
+  WHERE u.waid NOT IN (SELECT waid FROM internal_waids WHERE waid <> '')
+),
+onboarded AS (
+  SELECT t.id, t.tag, MIN(acf.updated_at) AS onboarded_at
+  FROM tagged t
   JOIN ai_companion_flows acf
-    ON acf.user_id = u.id
+    ON acf.user_id = t.id
    AND acf.type = 'onboarding'
    AND acf.is_complete = 'true'
-  WHERE u.waid NOT IN (SELECT waid FROM internal_waids WHERE waid <> '')
-  GROUP BY u.id
+  GROUP BY t.id, t.tag
 ),
-user_first_7d AS (
-  SELECT
+activity_days AS (
+  SELECT DISTINCT
+    o.tag,
     o.id,
-    o.d0,
-    date_trunc('week', o.d0)::date AS week_start,
-    COUNT(DISTINCT (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date) FILTER (
-      WHERE c.completed_at >= o.onboarded_at
-        AND (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN o.d0 AND o.d0 + 7
-    ) AS active_days_first_7d
+    (c.completed_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date
   FROM onboarded o
-  LEFT JOIN active_day_credits c
-    ON c.user_id = o.id
-  GROUP BY o.id, o.d0
+  JOIN active_day_credits c ON c.user_id = o.id
+  WHERE c.completed_at >= o.onboarded_at
 ),
-bounds AS (
-  SELECT
-    COALESCE(MIN(week_start), date_trunc('week', (SELECT today_sp FROM params))::date) AS min_week,
-    date_trunc('week', (SELECT today_sp FROM params))::date AS max_week
-  FROM user_first_7d
+first_activity AS (
+  SELECT tag, id, MIN(local_date) AS first_day
+  FROM activity_days
+  GROUP BY tag, id
 ),
-weeks AS (
-  SELECT gs::date AS week_start
-  FROM bounds b,
-       generate_series(b.min_week, b.max_week, INTERVAL '7 days') AS gs
+days AS (
+  SELECT w.period, gs::date AS local_date
+  FROM windows w
+  CROSS JOIN LATERAL generate_series(w.start_d, w.end_d, INTERVAL '1 day') AS gs
+),
+daily_dau AS (
+  SELECT d.period, p.tag, d.local_date, COUNT(DISTINCT ad.id)::numeric AS dau
+  FROM days d
+  CROSS JOIN partners p
+  LEFT JOIN activity_days ad
+    ON ad.tag = p.tag
+   AND ad.local_date = d.local_date
+  GROUP BY d.period, p.tag, d.local_date
+),
+avg_dau AS (
+  SELECT tag, period, ROUND(AVG(dau), 1) AS value
+  FROM daily_dau
+  GROUP BY tag, period
+),
+new_users AS (
+  SELECT t.tag, w.period, COUNT(DISTINCT t.id)::numeric AS value
+  FROM tagged t
+  JOIN windows w
+    ON (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN w.start_d AND w.end_d
+  GROUP BY t.tag, w.period
+),
+onboarded_in_window AS (
+  SELECT o.tag, w.period, COUNT(DISTINCT o.id)::numeric AS value
+  FROM onboarded o
+  JOIN windows w
+    ON (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN w.start_d AND w.end_d
+  GROUP BY o.tag, w.period
+),
+first_in_window AS (
+  SELECT f.tag, w.period, COUNT(DISTINCT f.id)::numeric AS value
+  FROM first_activity f
+  JOIN windows w ON f.first_day BETWEEN w.start_d AND w.end_d
+  GROUP BY f.tag, w.period
+),
+metrics AS (
+  SELECT tag, 'New users' AS metric, period, value FROM new_users
+  UNION ALL
+  SELECT tag, 'Onboarded', period, value FROM onboarded_in_window
+  UNION ALL
+  SELECT tag, 'First Activity', period, value FROM first_in_window
+  UNION ALL
+  SELECT tag, 'DAU', period, value FROM avg_dau
+),
+metric_defs AS (
+  SELECT *
+  FROM (VALUES
+    ('New users', 1, 'count'),
+    ('Onboarded', 2, 'count'),
+    ('First Activity', 3, 'count'),
+    ('DAU', 4, 'avg')
+  ) AS t(metric, sort_order, value_type)
 )
 SELECT
-  TO_CHAR(w.week_start, 'YYYY-MM-DD') AS week_start,
-  COUNT(u.id)::int AS onboarded_users,
-  COUNT(u.id) FILTER (WHERE u.active_days_first_7d >= 2)::int AS hit_users,
-  COALESCE(
-    ROUND(
-      100.0 * COUNT(u.id) FILTER (WHERE u.active_days_first_7d >= 2) / NULLIF(COUNT(u.id), 0),
-      1
-    ),
-    0.0
-  ) AS hit_pct
-FROM weeks w
-LEFT JOIN user_first_7d u
-  ON u.week_start = w.week_start
-GROUP BY w.week_start
-ORDER BY w.week_start;
+  p.label AS partner,
+  p.partner_order,
+  md.metric,
+  md.sort_order,
+  md.value_type,
+  COALESCE(c.value, 0) AS current_value,
+  COALESCE(v.value, 0) AS previous_value
+FROM partners p
+CROSS JOIN metric_defs md
+LEFT JOIN metrics c
+  ON c.tag = p.tag AND c.metric = md.metric AND c.period = 'current'
+LEFT JOIN metrics v
+  ON v.tag = p.tag AND v.metric = md.metric AND v.period = 'previous'
+ORDER BY p.partner_order, md.sort_order
 """
     return run_query(query)
 
@@ -4946,85 +5019,88 @@ if selected_section == "📊 Quick Insights":
         except Exception as _meta_err:
             st.warning(f"Could not load Meta messaging cost: {_meta_err}")
 
-    st.markdown("#### North Star")
+    st.markdown("#### Partnerships")
     st.caption(
-        "Share of users who onboarded that week and earned 2+ active days in days 0–7. "
-        "An active day is a workout, protein credit, or weigh-in; several credits on one date count once."
+        "Last 7 completed days vs the 7 days before, São Paulo time. Today is excluded. "
+        "New users created an account that week. Onboarded finished the onboarding flow that week. "
+        "First Activity is the week a user earned their first active day. "
+        "DAU is the average number of distinct active users per day. "
+        "An active day is a workout, protein credit, or weigh-in on or after onboarding; "
+        "several credits on one date count once."
     )
+
+    def _fmt_partner_value(value, value_type: str) -> str:
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return "—"
+        if value_type == "avg":
+            return f"{float(value):.1f}"
+        return str(int(round(float(value))))
+
+    def _partner_delta_html(curr, prev, value_type: str) -> str:
+        if curr is None or prev is None or pd.isna(curr) or pd.isna(prev):
+            return '<span style="color:#888;">—</span>'
+        diff = float(curr) - float(prev)
+        if value_type == "avg":
+            if abs(diff) < 0.05:
+                return '<span style="color:#888;">0.0</span>'
+            label = f"{diff:+.1f}"
+        else:
+            rounded = int(round(diff))
+            if rounded == 0:
+                return '<span style="color:#888;">0</span>'
+            label = f"{rounded:+d}"
+        color = "#00d4aa" if diff > 0 else "#ff6b6b"
+        arrow = "▲" if diff > 0 else "▼"
+        return f'<span style="color:{color};font-weight:600;">{arrow} {label}</span>'
+
     try:
-        _ns_df = get_north_star_weekly_metrics(exclude_internal)
-    except Exception as _ns_err:
-        _ns_df = pd.DataFrame()
-        st.warning(f"Could not load North Star metrics: {_ns_err}")
+        _partner_df = get_partner_weekly_metrics(exclude_internal)
+    except Exception as _partner_err:
+        _partner_df = pd.DataFrame()
+        st.warning(f"Could not load partnership metrics: {_partner_err}")
 
-    if not _ns_df.empty:
-        try:
-            import altair as alt
-
-            _ns_df = _ns_df.copy()
-            _ns_df["week_dt"] = pd.to_datetime(_ns_df["week_start"], errors="coerce")
-            _ns_df = _ns_df.sort_values("week_dt").reset_index(drop=True)
-            _ns_df["hit_pct"] = pd.to_numeric(_ns_df["hit_pct"], errors="coerce").fillna(0.0)
-            _ns_df["onboarded_users"] = pd.to_numeric(_ns_df["onboarded_users"], errors="coerce").fillna(0).astype(int)
-            _ns_df["hit_users"] = pd.to_numeric(_ns_df["hit_users"], errors="coerce").fillna(0).astype(int)
-            _ns_df["week_label"] = _ns_df["week_dt"].dt.strftime("%d %b")
-            _ns_df["week_order"] = _ns_df.index
-
-            _total_ns_weeks = len(_ns_df)
-            _default_ns_weeks = min(10, _total_ns_weeks)
-            _ns_chart_slot = st.container()
-
-            if _total_ns_weeks > 10:
-                _ns_weeks_to_show = st.slider(
-                    "Weeks",
-                    min_value=10,
-                    max_value=_total_ns_weeks,
-                    value=_default_ns_weeks,
-                    step=1,
-                    key="north_star_weeks_slider",
-                    label_visibility="collapsed",
+    if not _partner_df.empty:
+        _partner_df = _partner_df.sort_values(["partner_order", "sort_order"])
+        _partner_cols = st.columns(3)
+        for _col, (_label, _rows) in zip(
+            _partner_cols,
+            _partner_df.groupby("partner", sort=False),
+        ):
+            _cell = "padding:8px 10px;border-bottom:1px solid #2a2a2a;"
+            _head = "padding:8px 10px;border-bottom:1px solid #444;color:#aaa;font-weight:500;"
+            _body = []
+            for _, _row in _rows.iterrows():
+                _curr = _fmt_partner_value(_row.get("current_value"), _row.get("value_type"))
+                _prev = _fmt_partner_value(_row.get("previous_value"), _row.get("value_type"))
+                _delta = _partner_delta_html(
+                    _row.get("current_value"),
+                    _row.get("previous_value"),
+                    _row.get("value_type"),
                 )
-            else:
-                _ns_weeks_to_show = _total_ns_weeks
-
-            _ns_view = _ns_df.tail(_ns_weeks_to_show).copy()
-
-            _ns_bars = (
-                alt.Chart(_ns_view)
-                .mark_bar(color="#00d4aa")
-                .encode(
-                    x=alt.X(
-                        "week_label:N",
-                        sort=alt.EncodingSortField(field="week_order", order="ascending"),
-                        title=None,
-                        axis=alt.Axis(labelAngle=0),
-                    ),
-                    y=alt.Y(
-                        "hit_pct:Q",
-                        title="% Onboarded (2+ Active Days in 7D)",
-                        scale=alt.Scale(domain=[0, 100]),
-                    ),
-                    tooltip=[
-                        alt.Tooltip("week_start:N", title="Week Start"),
-                        alt.Tooltip("hit_pct:Q", title="% Hit (2+ Days in 7D)", format=".1f"),
-                        alt.Tooltip("hit_users:Q", title="Hit 2+ Days"),
-                        alt.Tooltip("onboarded_users:Q", title="Onboarded Users"),
-                    ],
+                _body.append(
+                    "<tr>"
+                    f"<td style='{_cell}'>{_row['metric']}</td>"
+                    f"<td style='{_cell}text-align:right;'>{_curr}</td>"
+                    f"<td style='{_cell}text-align:right;'>{_prev}</td>"
+                    f"<td style='{_cell}text-align:right;'>{_delta}</td>"
+                    "</tr>"
                 )
-            )
-            _ns_target = (
-                alt.Chart(pd.DataFrame({"target": [70.0]}))
-                .mark_rule(strokeDash=[4, 4], color="#ffffff", strokeWidth=2)
-                .encode(y="target:Q")
-            )
-
-            with _ns_chart_slot:
-                st.altair_chart(
-                    (_ns_bars + _ns_target).properties(height=300),
-                    use_container_width=True,
+            with _col:
+                st.markdown(f"**{_label}**")
+                st.markdown(
+                    "<table style='width:100%;border-collapse:collapse;margin:0 0 8px 0;'>"
+                    "<thead><tr>"
+                    f"<th style='text-align:left;{_head}'>Metric</th>"
+                    f"<th style='text-align:right;{_head}'>Last 7D</th>"
+                    f"<th style='text-align:right;{_head}'>Prev 7D</th>"
+                    f"<th style='text-align:right;{_head}'>Δ</th>"
+                    "</tr></thead>"
+                    f"<tbody>{''.join(_body)}</tbody>"
+                    "</table>",
+                    unsafe_allow_html=True,
                 )
-        except Exception as _ns_chart_err:
-            st.warning(f"Could not render North Star chart: {_ns_chart_err}")
+    else:
+        st.info("No partnership data available yet.")
 
     st.markdown("---")
 
