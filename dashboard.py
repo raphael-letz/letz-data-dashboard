@@ -1201,21 +1201,25 @@ def attach_openrouter_cost_per_mau(df: pd.DataFrame) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
-def get_partner_weekly_metrics(exclude_internal: bool = True) -> pd.DataFrame:
+def get_partner_weekly_metrics(exclude_internal: bool = True, as_of: str = "") -> pd.DataFrame:
     """
-    Week-on-week funnel for partnership tags on users.tags:
-    valesaude, microbiome, panvel.
+    Partnership funnel for users.tags valesaude, microbiome, and panvel.
 
-    Windows are the last 7 completed São Paulo days and the 7 days before.
-    Today is excluded.
+    as_of is the São Paulo date when the dashboard was opened (YYYY-MM-DD).
+    Current column is yesterday. Previous column is that same weekday a week
+    earlier. Both are single days.
 
-    New users: account created in the window.
-    Onboarded: onboarding flow completed in the window.
-    First Activity: first active day falls in the window. An active day is any
-    active_day_credits row on or after onboarding. Several credits on one date
-    count once.
-    DAU: average distinct active users per day across the 7 days in the window.
+    New users: account created that day.
+    Onboarded: onboarding flow completed that day.
+    First Activity: first active day is that day. An active day is any
+    active_day_credits row on or after onboarding. Several credits on one
+    date count once.
+    DAU: distinct active users that day.
     """
+    opened = datetime.strptime(as_of, "%Y-%m-%d").date() if as_of else _sao_paulo_today()
+    yesterday_d = opened - timedelta(days=1)
+    yesterday = yesterday_d.isoformat()
+    week_ago = (yesterday_d - timedelta(days=7)).isoformat()
     internal_waids = load_internal_users() if exclude_internal else []
     internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
     query = f"""
@@ -1223,14 +1227,7 @@ WITH internal_waids AS (
   SELECT unnest(ARRAY['{internal_waids_str}'])::varchar AS waid
 ),
 params AS (
-  SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date AS today_sp
-),
-windows AS (
-  SELECT 'current'::text AS period, today_sp - 7 AS start_d, today_sp - 1 AS end_d
-  FROM params
-  UNION ALL
-  SELECT 'previous', today_sp - 14, today_sp - 8
-  FROM params
+  SELECT DATE '{yesterday}' AS yesterday, DATE '{week_ago}' AS week_ago
 ),
 partners AS (
   SELECT *
@@ -1272,77 +1269,84 @@ first_activity AS (
   FROM activity_days
   GROUP BY tag, id
 ),
-days AS (
-  SELECT w.period, gs::date AS local_date
-  FROM windows w
-  CROSS JOIN LATERAL generate_series(w.start_d, w.end_d, INTERVAL '1 day') AS gs
-),
-daily_dau AS (
-  SELECT d.period, p.tag, d.local_date, COUNT(DISTINCT ad.id)::numeric AS dau
-  FROM days d
-  CROSS JOIN partners p
-  LEFT JOIN activity_days ad
-    ON ad.tag = p.tag
-   AND ad.local_date = d.local_date
-  GROUP BY d.period, p.tag, d.local_date
-),
-avg_dau AS (
-  SELECT tag, period, ROUND(AVG(dau), 1) AS value
-  FROM daily_dau
-  GROUP BY tag, period
-),
 new_users AS (
-  SELECT t.tag, w.period, COUNT(DISTINCT t.id)::numeric AS value
+  SELECT
+    t.tag,
+    COUNT(DISTINCT t.id) FILTER (
+      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT yesterday FROM params)
+    )::numeric AS current_value,
+    COUNT(DISTINCT t.id) FILTER (
+      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT week_ago FROM params)
+    )::numeric AS previous_value
   FROM tagged t
-  JOIN windows w
-    ON (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN w.start_d AND w.end_d
-  GROUP BY t.tag, w.period
+  GROUP BY t.tag
 ),
-onboarded_in_window AS (
-  SELECT o.tag, w.period, COUNT(DISTINCT o.id)::numeric AS value
+onboarded_on_day AS (
+  SELECT
+    o.tag,
+    COUNT(DISTINCT o.id) FILTER (
+      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT yesterday FROM params)
+    )::numeric AS current_value,
+    COUNT(DISTINCT o.id) FILTER (
+      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT week_ago FROM params)
+    )::numeric AS previous_value
   FROM onboarded o
-  JOIN windows w
-    ON (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN w.start_d AND w.end_d
-  GROUP BY o.tag, w.period
+  GROUP BY o.tag
 ),
-first_in_window AS (
-  SELECT f.tag, w.period, COUNT(DISTINCT f.id)::numeric AS value
+first_on_day AS (
+  SELECT
+    f.tag,
+    COUNT(DISTINCT f.id) FILTER (
+      WHERE f.first_day = (SELECT yesterday FROM params)
+    )::numeric AS current_value,
+    COUNT(DISTINCT f.id) FILTER (
+      WHERE f.first_day = (SELECT week_ago FROM params)
+    )::numeric AS previous_value
   FROM first_activity f
-  JOIN windows w ON f.first_day BETWEEN w.start_d AND w.end_d
-  GROUP BY f.tag, w.period
+  GROUP BY f.tag
+),
+dau AS (
+  SELECT
+    p.tag,
+    COUNT(DISTINCT ad.id) FILTER (
+      WHERE ad.local_date = (SELECT yesterday FROM params)
+    )::numeric AS current_value,
+    COUNT(DISTINCT ad.id) FILTER (
+      WHERE ad.local_date = (SELECT week_ago FROM params)
+    )::numeric AS previous_value
+  FROM partners p
+  LEFT JOIN activity_days ad ON ad.tag = p.tag
+  GROUP BY p.tag
 ),
 metrics AS (
-  SELECT tag, 'New users' AS metric, period, value FROM new_users
+  SELECT tag, 'New users' AS metric, current_value, previous_value FROM new_users
   UNION ALL
-  SELECT tag, 'Onboarded', period, value FROM onboarded_in_window
+  SELECT tag, 'Onboarded', current_value, previous_value FROM onboarded_on_day
   UNION ALL
-  SELECT tag, 'First Activity', period, value FROM first_in_window
+  SELECT tag, 'First Activity', current_value, previous_value FROM first_on_day
   UNION ALL
-  SELECT tag, 'DAU', period, value FROM avg_dau
+  SELECT tag, 'DAU', current_value, previous_value FROM dau
 ),
 metric_defs AS (
   SELECT *
   FROM (VALUES
-    ('New users', 1, 'count'),
-    ('Onboarded', 2, 'count'),
-    ('First Activity', 3, 'count'),
-    ('DAU', 4, 'avg')
-  ) AS t(metric, sort_order, value_type)
+    ('New users', 1),
+    ('Onboarded', 2),
+    ('First Activity', 3),
+    ('DAU', 4)
+  ) AS t(metric, sort_order)
 )
 SELECT
   p.label AS partner,
   p.partner_order,
   md.metric,
   md.sort_order,
-  md.value_type,
-  COALESCE(c.value, 0) AS current_value,
-  COALESCE(v.value, 0) AS previous_value
+  'count' AS value_type,
+  COALESCE(m.current_value, 0) AS current_value,
+  COALESCE(m.previous_value, 0) AS previous_value
 FROM partners p
 CROSS JOIN metric_defs md
-LEFT JOIN metrics c
-  ON c.tag = p.tag AND c.metric = md.metric AND c.period = 'current'
-LEFT JOIN metrics v
-  ON v.tag = p.tag AND v.metric = md.metric AND v.period = 'previous'
+LEFT JOIN metrics m ON m.tag = p.tag AND m.metric = md.metric
 ORDER BY p.partner_order, md.sort_order
 """
     return run_query(query)
@@ -5020,14 +5024,12 @@ if selected_section == "📊 Quick Insights":
             st.warning(f"Could not load Meta messaging cost: {_meta_err}")
 
     st.markdown("#### Partnerships")
-    st.caption(
-        "Last 7 completed days vs the 7 days before, São Paulo time. Today is excluded. "
-        "New users created an account that week. Onboarded finished the onboarding flow that week. "
-        "First Activity is the week a user earned their first active day. "
-        "DAU is the average number of distinct active users per day. "
-        "An active day is a workout, protein credit, or weigh-in on or after onboarding; "
-        "several credits on one date count once."
-    )
+
+    _partner_opened = _sao_paulo_today()
+    _partner_yesterday = _partner_opened - timedelta(days=1)
+    _partner_week_ago = _partner_yesterday - timedelta(days=7)
+    _partner_yesterday_label = "Yesterday"
+    _partner_week_ago_label = f"{_partner_week_ago.day} {_partner_week_ago.strftime('%b')}"
 
     def _fmt_partner_value(value, value_type: str) -> str:
         if value is None or (isinstance(value, float) and pd.isna(value)):
@@ -5054,7 +5056,7 @@ if selected_section == "📊 Quick Insights":
         return f'<span style="color:{color};font-weight:600;">{arrow} {label}</span>'
 
     try:
-        _partner_df = get_partner_weekly_metrics(exclude_internal)
+        _partner_df = get_partner_weekly_metrics(exclude_internal, _partner_opened.isoformat())
     except Exception as _partner_err:
         _partner_df = pd.DataFrame()
         st.warning(f"Could not load partnership metrics: {_partner_err}")
@@ -5091,8 +5093,8 @@ if selected_section == "📊 Quick Insights":
                     "<table style='width:100%;border-collapse:collapse;margin:0 0 8px 0;'>"
                     "<thead><tr>"
                     f"<th style='text-align:left;{_head}'>Metric</th>"
-                    f"<th style='text-align:right;{_head}'>Last 7D</th>"
-                    f"<th style='text-align:right;{_head}'>Prev 7D</th>"
+                    f"<th style='text-align:right;{_head}'>{_partner_yesterday_label}</th>"
+                    f"<th style='text-align:right;{_head}'>{_partner_week_ago_label}</th>"
                     f"<th style='text-align:right;{_head}'>Δ</th>"
                     "</tr></thead>"
                     f"<tbody>{''.join(_body)}</tbody>"
