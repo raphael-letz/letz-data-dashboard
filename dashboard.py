@@ -1206,20 +1206,21 @@ def get_partner_weekly_metrics(exclude_internal: bool = True, as_of: str = "") -
     Partnership funnel for users.tags valesaude, microbiome, and panvel.
 
     as_of is the São Paulo date when the dashboard was opened (YYYY-MM-DD).
-    Current column is yesterday. Previous column is that same weekday a week
-    earlier. Both are single days.
+    Current window is the 7 days ending that day, today included.
+    Previous window is the 7 days before that.
 
-    New users: account created that day.
-    Onboarded: onboarding flow completed that day.
-    First Activity: first active day is that day. An active day is any
+    New users: account created in the window.
+    Onboarded: onboarding flow completed in the window.
+    First Activity: first active day falls in the window. An active day is any
     active_day_credits row on or after onboarding. Several credits on one
     date count once.
-    DAU: distinct active users that day.
+    DAU: average distinct active users per day across the 7 days.
     """
     opened = datetime.strptime(as_of, "%Y-%m-%d").date() if as_of else _sao_paulo_today()
-    yesterday_d = opened - timedelta(days=1)
-    yesterday = yesterday_d.isoformat()
-    week_ago = (yesterday_d - timedelta(days=7)).isoformat()
+    current_end = opened
+    current_start = opened - timedelta(days=6)
+    previous_end = current_start - timedelta(days=1)
+    previous_start = previous_end - timedelta(days=6)
     internal_waids = load_internal_users() if exclude_internal else []
     internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
     query = f"""
@@ -1227,7 +1228,11 @@ WITH internal_waids AS (
   SELECT unnest(ARRAY['{internal_waids_str}'])::varchar AS waid
 ),
 params AS (
-  SELECT DATE '{yesterday}' AS yesterday, DATE '{week_ago}' AS week_ago
+  SELECT
+    DATE '{current_start.isoformat()}' AS current_start,
+    DATE '{current_end.isoformat()}' AS current_end,
+    DATE '{previous_start.isoformat()}' AS previous_start,
+    DATE '{previous_end.isoformat()}' AS previous_end
 ),
 partners AS (
   SELECT *
@@ -1269,79 +1274,98 @@ first_activity AS (
   FROM activity_days
   GROUP BY tag, id
 ),
+days AS (
+  SELECT 'current'::text AS period, gs::date AS local_date
+  FROM params p
+  CROSS JOIN LATERAL generate_series(p.current_start, p.current_end, INTERVAL '1 day') AS gs
+  UNION ALL
+  SELECT 'previous', gs::date
+  FROM params p
+  CROSS JOIN LATERAL generate_series(p.previous_start, p.previous_end, INTERVAL '1 day') AS gs
+),
+daily_dau AS (
+  SELECT d.period, p.tag, d.local_date, COUNT(DISTINCT ad.id)::numeric AS dau
+  FROM days d
+  CROSS JOIN partners p
+  LEFT JOIN activity_days ad
+    ON ad.tag = p.tag
+   AND ad.local_date = d.local_date
+  GROUP BY d.period, p.tag, d.local_date
+),
+avg_dau AS (
+  SELECT
+    tag,
+    ROUND(AVG(dau) FILTER (WHERE period = 'current'), 1) AS current_value,
+    ROUND(AVG(dau) FILTER (WHERE period = 'previous'), 1) AS previous_value
+  FROM daily_dau
+  GROUP BY tag
+),
 new_users AS (
   SELECT
     t.tag,
     COUNT(DISTINCT t.id) FILTER (
-      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT yesterday FROM params)
+      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
+        BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
     )::numeric AS current_value,
     COUNT(DISTINCT t.id) FILTER (
-      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT week_ago FROM params)
+      WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
+        BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
   FROM tagged t
   GROUP BY t.tag
 ),
-onboarded_on_day AS (
+onboarded_in_window AS (
   SELECT
     o.tag,
     COUNT(DISTINCT o.id) FILTER (
-      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT yesterday FROM params)
+      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date
+        BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
     )::numeric AS current_value,
     COUNT(DISTINCT o.id) FILTER (
-      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date = (SELECT week_ago FROM params)
+      WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date
+        BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
   FROM onboarded o
   GROUP BY o.tag
 ),
-first_on_day AS (
+first_in_window AS (
   SELECT
     f.tag,
     COUNT(DISTINCT f.id) FILTER (
-      WHERE f.first_day = (SELECT yesterday FROM params)
+      WHERE f.first_day
+        BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
     )::numeric AS current_value,
     COUNT(DISTINCT f.id) FILTER (
-      WHERE f.first_day = (SELECT week_ago FROM params)
+      WHERE f.first_day
+        BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
   FROM first_activity f
   GROUP BY f.tag
 ),
-dau AS (
-  SELECT
-    p.tag,
-    COUNT(DISTINCT ad.id) FILTER (
-      WHERE ad.local_date = (SELECT yesterday FROM params)
-    )::numeric AS current_value,
-    COUNT(DISTINCT ad.id) FILTER (
-      WHERE ad.local_date = (SELECT week_ago FROM params)
-    )::numeric AS previous_value
-  FROM partners p
-  LEFT JOIN activity_days ad ON ad.tag = p.tag
-  GROUP BY p.tag
-),
 metrics AS (
   SELECT tag, 'New users' AS metric, current_value, previous_value FROM new_users
   UNION ALL
-  SELECT tag, 'Onboarded', current_value, previous_value FROM onboarded_on_day
+  SELECT tag, 'Onboarded', current_value, previous_value FROM onboarded_in_window
   UNION ALL
-  SELECT tag, 'First Activity', current_value, previous_value FROM first_on_day
+  SELECT tag, 'First Activity', current_value, previous_value FROM first_in_window
   UNION ALL
-  SELECT tag, 'DAU', current_value, previous_value FROM dau
+  SELECT tag, 'DAU', current_value, previous_value FROM avg_dau
 ),
 metric_defs AS (
   SELECT *
   FROM (VALUES
-    ('New users', 1),
-    ('Onboarded', 2),
-    ('First Activity', 3),
-    ('DAU', 4)
-  ) AS t(metric, sort_order)
+    ('New users', 1, 'count'),
+    ('Onboarded', 2, 'count'),
+    ('First Activity', 3, 'count'),
+    ('DAU', 4, 'avg')
+  ) AS t(metric, sort_order, value_type)
 )
 SELECT
   p.label AS partner,
   p.partner_order,
   md.metric,
   md.sort_order,
-  'count' AS value_type,
+  md.value_type,
   COALESCE(m.current_value, 0) AS current_value,
   COALESCE(m.previous_value, 0) AS previous_value
 FROM partners p
@@ -5026,10 +5050,6 @@ if selected_section == "📊 Quick Insights":
     st.markdown("#### Partnerships")
 
     _partner_opened = _sao_paulo_today()
-    _partner_yesterday = _partner_opened - timedelta(days=1)
-    _partner_week_ago = _partner_yesterday - timedelta(days=7)
-    _partner_yesterday_label = "Yesterday"
-    _partner_week_ago_label = f"{_partner_week_ago.day} {_partner_week_ago.strftime('%b')}"
 
     def _fmt_partner_value(value, value_type: str) -> str:
         if value is None or (isinstance(value, float) and pd.isna(value)):
@@ -5093,8 +5113,8 @@ if selected_section == "📊 Quick Insights":
                     "<table style='width:100%;border-collapse:collapse;margin:0 0 8px 0;'>"
                     "<thead><tr>"
                     f"<th style='text-align:left;{_head}'>Metric</th>"
-                    f"<th style='text-align:right;{_head}'>{_partner_yesterday_label}</th>"
-                    f"<th style='text-align:right;{_head}'>{_partner_week_ago_label}</th>"
+                    f"<th style='text-align:right;{_head}'>Last 7D</th>"
+                    f"<th style='text-align:right;{_head}'>Prior 7D</th>"
                     f"<th style='text-align:right;{_head}'>Δ</th>"
                     "</tr></thead>"
                     f"<tbody>{''.join(_body)}</tbody>"
