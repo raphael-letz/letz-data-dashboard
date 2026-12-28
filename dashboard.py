@@ -1382,6 +1382,7 @@ def get_quick_insights_engagement_table(exclude_internal: bool = True) -> pd.Dat
     Investor-facing engagement comparison for Quick Insights.
 
     Rows: DEU, DAU, avg rolling 30-day MAU, DAU/MAU, LLM cost/MAU,
+    Meta messaging cost/MAU, rewards cost/MAU,
     1D/7D/14D/30D/60D/90D retention.
     Columns: last 7 completed local days vs previous 7 completed local days
     (America/Sao_Paulo; today excluded for DEU/DAU/MAU/cost).
@@ -1850,6 +1851,8 @@ def _save_llm_cost_forecast_cache(budgets: dict, source: str) -> None:
         "utility_run_rate": budgets.get("utility_run_rate") or {},
         "window_run_rate": budgets.get("window_run_rate") or {},
         "forecast_mau": budgets.get("forecast_mau") or {},
+        "rewards_cost_per_mau": budgets.get("rewards_cost_per_mau") or {},
+        "rewards_run_rate": budgets.get("rewards_run_rate") or {},
     }
     try:
         os.makedirs(os.path.dirname(LLM_COST_FORECAST_CACHE_PATH), exist_ok=True)
@@ -1915,6 +1918,8 @@ def _budgets_from_forecast_csv(csv_text: str) -> dict:
         "utility_run_rate": {},
         "window_run_rate": {},
         "forecast_mau": {},
+        "rewards_cost_per_mau": {},
+        "rewards_run_rate": {},
     }
     for row in rows[header_idx + 1:]:
         label_cells = [c.strip().lower() for c in row[:3]]
@@ -1929,6 +1934,10 @@ def _budgets_from_forecast_csv(csv_text: str) -> dict:
             budgets["utility_run_rate"] = _months_from_labeled_row(row, month_cols)
         elif "24h-window" in label or "24h window" in label:
             budgets["window_run_rate"] = _months_from_labeled_row(row, month_cols)
+        elif "reward" in label and "mau" in label:
+            budgets["rewards_cost_per_mau"] = _months_from_labeled_row(row, month_cols)
+        elif "reward" in label:
+            budgets["rewards_run_rate"] = _months_from_labeled_row(row, month_cols)
         elif label == "mau":
             budgets["forecast_mau"] = _months_from_labeled_row(row, month_cols)
     return budgets
@@ -1970,6 +1979,8 @@ def get_llm_cost_budget_series() -> tuple[dict, str]:
         "utility_run_rate": cache.get("utility_run_rate") or {},
         "window_run_rate": cache.get("window_run_rate") or {},
         "forecast_mau": cache.get("forecast_mau") or {},
+        "rewards_cost_per_mau": cache.get("rewards_cost_per_mau") or {},
+        "rewards_run_rate": cache.get("rewards_run_rate") or {},
     }
     synced_at = cache.get("synced_at")
     source = "cached forecast"
@@ -2031,6 +2042,51 @@ def get_meta_message_budgets_for_month(month_name: str) -> tuple[float | None, f
     if total is not None and forecast_mau:
         cost_per_mau = total / forecast_mau
     return marketing, service, cost_per_mau, source
+
+
+def get_rewards_cost_budgets_for_month(month_name: str) -> tuple[float | None, float | None, str]:
+    """Return (rewards cost/MAU budget, rewards run-rate budget, source) in BRL."""
+    budgets, source = get_llm_cost_budget_series()
+    cost_per_mau = _parse_forecast_usd((budgets.get("rewards_cost_per_mau") or {}).get(month_name))
+    run_rate = _parse_forecast_usd((budgets.get("rewards_run_rate") or {}).get(month_name))
+    return cost_per_mau, run_rate, source
+
+
+@st.cache_data(ttl=3600)
+def get_usd_brl_rate() -> tuple[float | None, str]:
+    """Return (Brazilian reais per 1 US dollar, source label)."""
+    sources = (
+        (
+            "https://api.frankfurter.app/latest?from=USD&to=BRL",
+            "Frankfurter",
+            lambda payload: (payload.get("rates") or {}).get("BRL"),
+        ),
+        (
+            "https://open.er-api.com/v6/latest/USD",
+            "ExchangeRate-API",
+            lambda payload: (payload.get("rates") or {}).get("BRL"),
+        ),
+    )
+    for url, label, extract in sources:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "LETZ-Dashboard/1.0"})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode())
+            rate = float(extract(payload) or 0)
+            if rate > 0:
+                return rate, label
+        except Exception:
+            continue
+    return None, ""
+
+
+def brl_to_usd(amount_brl, usd_brl_rate) -> float | None:
+    """Convert Brazilian reais to US dollars."""
+    if amount_brl is None or (isinstance(amount_brl, float) and pd.isna(amount_brl)):
+        return None
+    if not usd_brl_rate:
+        return None
+    return float(amount_brl) / float(usd_brl_rate)
 
 
 @st.cache_data(ttl=300)
@@ -2147,6 +2203,111 @@ def attach_meta_message_cost_per_mau(df: pd.DataFrame) -> pd.DataFrame:
         ),
     })
     base = df.loc[df["metric"] != "Meta messaging cost/MAU"]
+    out = pd.concat([base, pd.DataFrame([row])], ignore_index=True)
+    return out.sort_values("sort_order").reset_index(drop=True)
+
+
+@st.cache_data(ttl=300)
+def get_hard_rewards_cost_summary(exclude_internal: bool = True) -> pd.DataFrame:
+    """
+    Cash voucher cost from hard_rewards, in Brazilian reais.
+
+    Counts amount_cents on Shopee and iFood vouchers, dated by the São Paulo
+    day the reward was offered. Diploma, wristband, and call rewards have no
+    cash amount and are left out. Windows match the Cost tab: last 7 completed
+    days, previous 7, month-to-date through yesterday, and month-to-date as of
+    7 days ago.
+    """
+    internal_waids = load_internal_users() if exclude_internal else []
+    internal_waids_str = "', '".join(internal_waids) if internal_waids else "''"
+    query = f"""
+WITH internal_waids AS (
+    SELECT unnest(ARRAY['{internal_waids_str}'])::varchar AS waid
+),
+params AS (
+    SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date AS as_of_local_date
+),
+bounds AS (
+    SELECT
+        as_of_local_date,
+        as_of_local_date - 7 AS current_start,
+        as_of_local_date - 1 AS current_end,
+        as_of_local_date - 14 AS prior_start,
+        as_of_local_date - 8 AS prior_end,
+        date_trunc('month', as_of_local_date)::date AS month_start,
+        (as_of_local_date - 7) AS prev_as_of,
+        date_trunc('month', as_of_local_date - 7)::date AS prev_month_start
+    FROM params
+),
+rewards AS (
+    SELECT
+        (hr.offered_at AT TIME ZONE 'America/Sao_Paulo')::date AS local_date,
+        hr.amount_cents
+    FROM hard_rewards hr
+    JOIN users u ON u.id = hr.user_id
+    WHERE hr.amount_cents IS NOT NULL
+      AND COALESCE(hr.currency, 'BRL') = 'BRL'
+      AND hr.offered_at IS NOT NULL
+      AND u.waid NOT IN (SELECT waid FROM internal_waids WHERE waid <> '')
+      AND hr.offered_at >= (
+          SELECT (LEAST(prior_start, month_start, prev_month_start)::timestamp
+                  AT TIME ZONE 'America/Sao_Paulo')
+          FROM bounds
+      )
+)
+SELECT
+    COALESCE(SUM(r.amount_cents) FILTER (
+        WHERE r.local_date BETWEEN b.current_start AND b.current_end
+    ), 0) / 100.0 AS current_7d_brl,
+    COALESCE(SUM(r.amount_cents) FILTER (
+        WHERE r.local_date BETWEEN b.prior_start AND b.prior_end
+    ), 0) / 100.0 AS prior_7d_brl,
+    COALESCE(SUM(r.amount_cents) FILTER (
+        WHERE r.local_date BETWEEN b.month_start AND b.current_end
+    ), 0) / 100.0 AS mtd_brl,
+    COALESCE(SUM(r.amount_cents) FILTER (
+        WHERE r.local_date BETWEEN b.prev_month_start AND (b.prev_as_of - 1)
+    ), 0) / 100.0 AS mtd_prev_brl
+FROM bounds b
+LEFT JOIN rewards r ON TRUE
+GROUP BY b.current_start, b.current_end, b.prior_start, b.prior_end,
+         b.month_start, b.prev_as_of, b.prev_month_start
+"""
+    return run_query(query)
+
+
+def attach_rewards_cost_per_mau(df: pd.DataFrame) -> pd.DataFrame:
+    """Fill rewards cost/MAU from hard_rewards voucher spend and the MAU row."""
+    if df is None or df.empty:
+        return df
+    mau = df.loc[df["metric"] == "MAU (avg. rolling 30-day MAU)"]
+    if mau.empty:
+        return df
+    current_mau = float(mau.iloc[0]["current_value"] or 0)
+    previous_mau = float(mau.iloc[0]["previous_value"] or 0)
+    costs = get_hard_rewards_cost_summary()
+    if costs is None or costs.empty:
+        return df
+    row_costs = costs.iloc[0]
+    as_of = _sao_paulo_today()
+    days_in_month = calendar.monthrange(as_of.year, as_of.month)[1]
+
+    def per_mau(period_cost, mau_n):
+        if period_cost is None or (isinstance(period_cost, float) and pd.isna(period_cost)):
+            return None
+        if not mau_n:
+            return None
+        return round((float(period_cost) / 7.0 * days_in_month) / mau_n, 2)
+
+    row = {col: None for col in df.columns}
+    row.update({
+        "sort_order": 5.7,
+        "metric": "Rewards cost/MAU",
+        "value_type": "brl",
+        "current_value": per_mau(row_costs.get("current_7d_brl"), current_mau),
+        "previous_value": per_mau(row_costs.get("prior_7d_brl"), previous_mau),
+    })
+    base = df.loc[df["metric"] != "Rewards cost/MAU"]
     out = pd.concat([base, pd.DataFrame([row])], ignore_index=True)
     return out.sort_values("sort_order").reset_index(drop=True)
 
@@ -4998,6 +5159,8 @@ if selected_section == "📊 Quick Insights":
         st.warning(f"Could not load DAU metrics: {_dau_err}")
 
     # ── 1. Engagement comparison table ───────────────────────────────────────
+    _usd_brl_rate, _usd_brl_source = get_usd_brl_rate()
+
     def _fmt_engagement_cell(row, prefix: str) -> str:
         value = row.get(f"{prefix}_value")
         if value is None or (isinstance(value, float) and pd.isna(value)):
@@ -5013,6 +5176,11 @@ if selected_section == "📊 Quick Insights":
             return f"{float(value):.1f}%"
         if value_type == "usd":
             return f"${float(value):,.2f}"
+        if value_type == "brl":
+            usd = brl_to_usd(value, _usd_brl_rate)
+            if usd is None:
+                return f"R${float(value):,.2f}"
+            return f"R${float(value):,.2f} (${usd:,.2f})"
         return f"{float(value):.1f}"
 
     def _engagement_delta_html(curr, prev, value_type: str = "count") -> str:
@@ -5020,12 +5188,25 @@ if selected_section == "📊 Quick Insights":
             return '<span style="color:#888;">—</span>'
         diff = float(curr) - float(prev)
         if abs(diff) < 1e-9:
-            zero_label = "$0.00" if value_type == "usd" else "0.0"
+            if value_type == "usd":
+                zero_label = "$0.00"
+            elif value_type == "brl":
+                zero_label = "R$0.00 ($0.00)" if _usd_brl_rate else "R$0.00"
+            else:
+                zero_label = "0.0"
             return f'<span style="color:#888;">{zero_label}</span>'
-        # Higher is better, except cost rows (value_type usd).
-        improvement = diff < 0 if value_type == "usd" else diff > 0
+        # Higher is better, except cost rows (value_type usd or brl).
+        improvement = diff < 0 if value_type in {"usd", "brl"} else diff > 0
         color = "#00d4aa" if improvement else "#ff6b6b"
         arrow = "▲" if diff > 0 else "▼"
+        if value_type == "brl":
+            usd_diff = brl_to_usd(diff, _usd_brl_rate)
+            if usd_diff is None:
+                return f'<span style="color:{color};font-weight:600;">{arrow} {diff:+.2f}</span>'
+            return (
+                f'<span style="color:{color};font-weight:600;">'
+                f"{arrow} {diff:+.2f} ({usd_diff:+.2f})</span>"
+            )
         if value_type == "usd":
             return f'<span style="color:{color};font-weight:600;">{arrow} {diff:+.2f}</span>'
         return f'<span style="color:{color};font-weight:600;">{arrow} {diff:+.1f}</span>'
@@ -5046,6 +5227,10 @@ if selected_section == "📊 Quick Insights":
             _eng_df = attach_meta_message_cost_per_mau(_eng_df)
         except Exception as _meta_err:
             st.warning(f"Could not load Meta messaging cost: {_meta_err}")
+        try:
+            _eng_df = attach_rewards_cost_per_mau(_eng_df)
+        except Exception as _rewards_err:
+            st.warning(f"Could not load rewards cost: {_rewards_err}")
 
     st.markdown("#### Partnerships")
 
@@ -5162,7 +5347,16 @@ if selected_section == "📊 Quick Insights":
             "LLM cost/MAU = (7-day OpenRouter letz-prod spend ÷ 7 × days in the current month) ÷ the MAU row above. "
             "Meta messaging cost/MAU uses that same formula on outbound coach messages: "
             "marketing templates at $0.0625, utility templates and service messages at $0.0068. "
-            "Retention: among users who earned a first active day and had enough time to mature into the "
+            "Rewards cost/MAU uses that same formula on hard_rewards voucher amounts in Brazilian reais "
+            "(Shopee and iFood), dated by the day the voucher was offered. "
+            + (
+                f"USD uses {_usd_brl_rate:.2f} reais per dollar"
+                + (f" ({_usd_brl_source})" if _usd_brl_source else "")
+                + ". "
+                if _usd_brl_rate
+                else "USD conversion is unavailable right now. "
+            )
+            + "Retention: among users who earned a first active day and had enough time to mature into the "
             "window. An active day is a logged activity or a protein or weigh-in credit, and credits on the "
             "same local day count once. 1D counts another active day within 24 hours of the first; "
             "7D counts another active day within 7 days of the first; "
@@ -6177,10 +6371,65 @@ if selected_section == "💰 Cost":
     except Exception:
         budget_meta_mkt = budget_meta_svc = budget_meta_mau = None
 
+    try:
+        rewards_cost_df = get_hard_rewards_cost_summary(exclude_internal)
+        rewards_row = (
+            rewards_cost_df.iloc[0]
+            if rewards_cost_df is not None and not rewards_cost_df.empty
+            else {}
+        )
+        current_7d_rewards = float(rewards_row.get("current_7d_brl", 0) or 0)
+        prior_7d_rewards = float(rewards_row.get("prior_7d_brl", 0) or 0)
+        mtd_rewards = float(rewards_row.get("mtd_brl", 0) or 0)
+        mtd_rewards_prev = float(rewards_row.get("mtd_prev_brl", 0) or 0)
+    except Exception as e:
+        st.warning(f"Could not load rewards cost: {e}")
+        current_7d_rewards = prior_7d_rewards = mtd_rewards = mtd_rewards_prev = None
+
+    rewards_mau_current = (
+        (current_7d_rewards / 7.0 * _days_in_month) / current_7d_mau
+        if current_7d_mau and current_7d_rewards is not None else None
+    )
+    rewards_mau_prior = (
+        (prior_7d_rewards / 7.0 * _days_in_month) / prior_7d_mau
+        if prior_7d_mau and prior_7d_rewards is not None else None
+    )
+    rewards_run_rate = (
+        (mtd_rewards / _mtd_days) * _days_in_month
+        if _mtd_days and mtd_rewards is not None else None
+    )
+    rewards_run_rate_prev = (
+        (mtd_rewards_prev / _prev_mtd_days) * _prev_days_in_month
+        if _prev_mtd_days and mtd_rewards_prev is not None else None
+    )
+
+    try:
+        budget_rewards_mau, budget_rewards_run, _rewards_budget_source = (
+            get_rewards_cost_budgets_for_month(_month_name)
+        )
+    except Exception:
+        budget_rewards_mau = budget_rewards_run = None
+
+    _usd_brl_rate, _usd_brl_source = get_usd_brl_rate()
+
     def _fmt_usd(value, precision=2):
         if value is None or (isinstance(value, float) and pd.isna(value)):
             return "—"
         return f"${float(value):,.{precision}f}"
+
+    def _fmt_brl(value, precision=2):
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return "—"
+        usd = brl_to_usd(value, _usd_brl_rate)
+        brl_label = f"R${float(value):,.{precision}f}"
+        if usd is None:
+            return brl_label
+        return f"{brl_label} ({_fmt_usd(usd, precision)})"
+
+    def _fmt_money(value, precision=2, currency="usd"):
+        if currency == "brl":
+            return _fmt_brl(value, precision)
+        return _fmt_usd(value, precision)
 
     def _budget_color(curr, budget, neutral_pct=0.02) -> str:
         """Colour Last 7d vs budget: over = red, under = green, near = neutral."""
@@ -6208,12 +6457,12 @@ if selected_section == "💰 Cost":
             return ""
         return " ▲" if rel > 0 else " ▼"
 
-    def _last7d_html(curr, prev, budget, precision=2) -> str:
+    def _last7d_html(curr, prev, budget, precision=2, currency="usd") -> str:
         color = _budget_color(curr, budget)
         arrow = _trend_arrow(curr, prev)
         return (
             f"<span style='color:{color};font-weight:600;'>"
-            f"{_fmt_usd(curr, precision)}{arrow}</span>"
+            f"{_fmt_money(curr, precision, currency)}{arrow}</span>"
         )
 
     _kpi_rows = [
@@ -6252,19 +6501,36 @@ if selected_section == "💰 Cost":
             "budget": budget_meta_svc,
             "precision": 0,
         },
+        {
+            "metric": "Rewards cost/MAU (last 7d)",
+            "current": rewards_mau_current,
+            "previous": rewards_mau_prior,
+            "budget": budget_rewards_mau,
+            "precision": 2,
+            "currency": "brl",
+        },
+        {
+            "metric": f"Rewards cost — run rate ({_month_name})",
+            "current": rewards_run_rate,
+            "previous": rewards_run_rate_prev,
+            "budget": budget_rewards_run,
+            "precision": 0,
+            "currency": "brl",
+        },
     ]
 
     st.markdown("#### KPI")
     _kpi_rows_html = []
     for _row in _kpi_rows:
         _prec = _row["precision"]
+        _currency = _row.get("currency", "usd")
         _kpi_rows_html.append(
             "<tr>"
             f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;font-size:1.15rem;'>{_row['metric']}</td>"
             f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;text-align:right;font-size:1.15rem;'>"
-            f"{_last7d_html(_row['current'], _row['previous'], _row['budget'], _prec)}</td>"
-            f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;text-align:right;font-size:1.15rem;'>{_fmt_usd(_row['previous'], _prec)}</td>"
-            f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;text-align:right;font-size:1.15rem;'>{_fmt_usd(_row['budget'], _prec)}</td>"
+            f"{_last7d_html(_row['current'], _row['previous'], _row['budget'], _prec, _currency)}</td>"
+            f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;text-align:right;font-size:1.15rem;'>{_fmt_money(_row['previous'], _prec, _currency)}</td>"
+            f"<td style='padding:12px 14px;border-bottom:1px solid #2a2a2a;text-align:right;font-size:1.15rem;'>{_fmt_money(_row['budget'], _prec, _currency)}</td>"
             "</tr>"
         )
     st.markdown(
@@ -6284,8 +6550,18 @@ if selected_section == "💰 Cost":
         "Marketing templates (template_category MARKETING) are $0.0625. "
         "Utility templates and service messages (no category) are $0.0068. "
         "template_category is recorded from 16 Oct 2026; earlier messages count as service. "
-        "Cost/MAU = (7-day cost ÷ 7 × days in the month) ÷ rolling 30-day MAU. "
-        "Run rate = month-to-date through yesterday ÷ elapsed days × days in the month."
+        "Rewards cost is hard_rewards voucher spend in Brazilian reais "
+        "(Shopee 10 reais, iFood 30 reais), dated by the São Paulo day the voucher was offered. "
+        + (
+            f"USD uses {_usd_brl_rate:.2f} reais per dollar"
+            + (f" ({_usd_brl_source})" if _usd_brl_source else "")
+            + ". "
+            if _usd_brl_rate
+            else "USD conversion is unavailable right now. "
+        )
+        + "Diploma, wristband, and call rewards have no cash amount. "
+        + "Cost/MAU = (7-day cost ÷ 7 × days in the month) ÷ rolling 30-day MAU. "
+        + "Run rate = month-to-date through yesterday ÷ elapsed days × days in the month."
     )
 
     st.markdown("---")
