@@ -6,4 +6,6 @@ pytz>=2024.1
 altair>=5.0.0
 deep-translator>=1.11.0
 openai>=1.40.0
+google-analytics-data>=0.18.0
+protobuf>=6.33.5,<7
 

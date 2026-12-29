@@ -1209,12 +1209,17 @@ def get_partner_weekly_metrics(exclude_internal: bool = True, as_of: str = "") -
     Current window is the 7 days ending that day, today included.
     Previous window is the 7 days before that.
 
-    New users: account created in the window.
-    Onboarded: onboarding flow completed in the window.
-    First Activity: first active day falls in the window. An active day is any
-    active_day_credits row on or after onboarding. Several credits on one
+    Total is the lifetime count as of as_of. vs. last 7D compares the current
+    window with the previous window.
+
+    Joined: accounts created.
+    Onboarded: onboarding flow completed.
+    First Activity: users who have earned a first active day. An active day is
+    any active_day_credits row on or after onboarding. Several credits on one
     date count once.
-    DAU: average distinct active users per day across the 7 days.
+    2+ activities: users with 2+ distinct active days.
+    DAU total: average distinct active users per day from the partner's first
+    join through as_of. The comparison uses the two 7-day windows.
     """
     opened = datetime.strptime(as_of, "%Y-%m-%d").date() if as_of else _sao_paulo_today()
     current_end = opened
@@ -1237,9 +1242,9 @@ params AS (
 partners AS (
   SELECT *
   FROM (VALUES
-    ('valesaude', 'Vale Saúde', 1),
-    ('microbiome', 'Microbiome', 2),
-    ('panvel', 'Panvel', 3)
+    ('panvel', 'Panvel', 1),
+    ('valesaude', 'Vale Saúde', 2),
+    ('microbiome', 'Microbiome', 3)
   ) AS t(tag, label, partner_order)
 ),
 tagged AS (
@@ -1300,9 +1305,38 @@ avg_dau AS (
   FROM daily_dau
   GROUP BY tag
 ),
+partner_start AS (
+  SELECT tag, MIN((created_at AT TIME ZONE 'America/Sao_Paulo')::date) AS start_d
+  FROM tagged
+  GROUP BY tag
+),
+lifetime_days AS (
+  SELECT p.tag, gs::date AS local_date
+  FROM partners p
+  JOIN partner_start s ON s.tag = p.tag
+  CROSS JOIN LATERAL generate_series(
+    s.start_d,
+    (SELECT current_end FROM params),
+    INTERVAL '1 day'
+  ) AS gs
+),
+lifetime_daily_dau AS (
+  SELECT d.tag, d.local_date, COUNT(DISTINCT ad.id)::numeric AS dau
+  FROM lifetime_days d
+  LEFT JOIN activity_days ad
+    ON ad.tag = d.tag
+   AND ad.local_date = d.local_date
+  GROUP BY d.tag, d.local_date
+),
+lifetime_dau AS (
+  SELECT tag, ROUND(AVG(dau), 1) AS total_value
+  FROM lifetime_daily_dau
+  GROUP BY tag
+),
 new_users AS (
   SELECT
-    t.tag,
+    p.tag,
+    COUNT(DISTINCT t.id)::numeric AS total_value,
     COUNT(DISTINCT t.id) FILTER (
       WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
         BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
@@ -1311,12 +1345,14 @@ new_users AS (
       WHERE (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
         BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
-  FROM tagged t
-  GROUP BY t.tag
+  FROM partners p
+  LEFT JOIN tagged t ON t.tag = p.tag
+  GROUP BY p.tag
 ),
 onboarded_in_window AS (
   SELECT
-    o.tag,
+    p.tag,
+    COUNT(DISTINCT o.id)::numeric AS total_value,
     COUNT(DISTINCT o.id) FILTER (
       WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date
         BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
@@ -1325,12 +1361,14 @@ onboarded_in_window AS (
       WHERE (o.onboarded_at AT TIME ZONE 'America/Sao_Paulo')::date
         BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
-  FROM onboarded o
-  GROUP BY o.tag
+  FROM partners p
+  LEFT JOIN onboarded o ON o.tag = p.tag
+  GROUP BY p.tag
 ),
 first_in_window AS (
   SELECT
-    f.tag,
+    p.tag,
+    COUNT(DISTINCT f.id)::numeric AS total_value,
     COUNT(DISTINCT f.id) FILTER (
       WHERE f.first_day
         BETWEEN (SELECT current_start FROM params) AND (SELECT current_end FROM params)
@@ -1339,25 +1377,61 @@ first_in_window AS (
       WHERE f.first_day
         BETWEEN (SELECT previous_start FROM params) AND (SELECT previous_end FROM params)
     )::numeric AS previous_value
-  FROM first_activity f
-  GROUP BY f.tag
+  FROM partners p
+  LEFT JOIN first_activity f ON f.tag = p.tag
+  GROUP BY p.tag
+),
+user_window_days AS (
+  SELECT ad.tag, ad.id, d.period, COUNT(*)::int AS active_days
+  FROM activity_days ad
+  JOIN days d ON d.local_date = ad.local_date
+  GROUP BY ad.tag, ad.id, d.period
+),
+lifetime_active AS (
+  SELECT tag, id, COUNT(*)::int AS active_days
+  FROM activity_days
+  GROUP BY tag, id
+),
+two_plus AS (
+  SELECT
+    p.tag,
+    COUNT(DISTINCT l.id) FILTER (WHERE l.active_days >= 2)::numeric AS total_value,
+    COUNT(DISTINCT u.id) FILTER (WHERE u.period = 'current' AND u.active_days >= 2)::numeric AS current_value,
+    COUNT(DISTINCT u.id) FILTER (WHERE u.period = 'previous' AND u.active_days >= 2)::numeric AS previous_value
+  FROM partners p
+  LEFT JOIN lifetime_active l ON l.tag = p.tag
+  LEFT JOIN user_window_days u ON u.tag = p.tag
+  GROUP BY p.tag
+),
+dau AS (
+  SELECT
+    p.tag,
+    COALESCE(l.total_value, 0) AS total_value,
+    COALESCE(a.current_value, 0) AS current_value,
+    COALESCE(a.previous_value, 0) AS previous_value
+  FROM partners p
+  LEFT JOIN lifetime_dau l ON l.tag = p.tag
+  LEFT JOIN avg_dau a ON a.tag = p.tag
 ),
 metrics AS (
-  SELECT tag, 'New users' AS metric, current_value, previous_value FROM new_users
+  SELECT tag, 'Joined' AS metric, total_value, current_value, previous_value FROM new_users
   UNION ALL
-  SELECT tag, 'Onboarded', current_value, previous_value FROM onboarded_in_window
+  SELECT tag, 'Onboarded', total_value, current_value, previous_value FROM onboarded_in_window
   UNION ALL
-  SELECT tag, 'First Activity', current_value, previous_value FROM first_in_window
+  SELECT tag, 'First Activity', total_value, current_value, previous_value FROM first_in_window
   UNION ALL
-  SELECT tag, 'DAU', current_value, previous_value FROM avg_dau
+  SELECT tag, '2+ activities', total_value, current_value, previous_value FROM two_plus
+  UNION ALL
+  SELECT tag, 'DAU', total_value, current_value, previous_value FROM dau
 ),
 metric_defs AS (
   SELECT *
   FROM (VALUES
-    ('New users', 1, 'count'),
+    ('Joined', 1, 'count'),
     ('Onboarded', 2, 'count'),
     ('First Activity', 3, 'count'),
-    ('DAU', 4, 'avg')
+    ('2+ activities', 4, 'count'),
+    ('DAU', 5, 'avg')
   ) AS t(metric, sort_order, value_type)
 )
 SELECT
@@ -1366,6 +1440,7 @@ SELECT
   md.metric,
   md.sort_order,
   md.value_type,
+  COALESCE(m.total_value, 0) AS total_value,
   COALESCE(m.current_value, 0) AS current_value,
   COALESCE(m.previous_value, 0) AS previous_value
 FROM partners p
@@ -1374,6 +1449,95 @@ LEFT JOIN metrics m ON m.tag = p.tag AND m.metric = md.metric
 ORDER BY p.partner_order, md.sort_order
 """
     return run_query(query)
+
+
+GA4_PROPERTY_ID = "539454589"
+GA4_LANDING_PATHS = {
+    "Panvel": ["/panvel", "/panvel/", "/panvel.html"],
+    "Microbiome": ["/microbiome", "/microbiome/", "/microbiome.html"],
+}
+
+
+def _ga4_credentials():
+    """Load the GA4 service account from Streamlit secrets or the local secrets file."""
+    from google.oauth2 import service_account
+
+    scopes = ["https://www.googleapis.com/auth/analytics.readonly"]
+    try:
+        if hasattr(st, "secrets") and "ga4_service_account" in st.secrets:
+            info = dict(st.secrets["ga4_service_account"])
+            return service_account.Credentials.from_service_account_info(info, scopes=scopes)
+    except Exception:
+        pass
+
+    key_path = os.getenv("GA4_SERVICE_ACCOUNT_FILE") or os.path.join(
+        os.path.dirname(__file__),
+        "secrets",
+        "letz-data-dashboard-fcdd89429789.json",
+    )
+    if not os.path.isfile(key_path):
+        raise FileNotFoundError("GA4 service account file is missing.")
+    return service_account.Credentials.from_service_account_file(key_path, scopes=scopes)
+
+
+def _ga4_unique_users(client, paths: list, start_date: str, end_date: str) -> int:
+    from google.analytics.data_v1beta.types import (
+        DateRange,
+        Filter,
+        FilterExpression,
+        Metric,
+        RunReportRequest,
+    )
+
+    request = RunReportRequest(
+        property=f"properties/{GA4_PROPERTY_ID}",
+        date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
+        metrics=[Metric(name="totalUsers")],
+        dimension_filter=FilterExpression(
+            filter=Filter(
+                field_name="pagePath",
+                in_list_filter=Filter.InListFilter(values=paths),
+            )
+        ),
+    )
+    response = client.run_report(request)
+    if not response.rows:
+        return 0
+    return int(response.rows[0].metric_values[0].value)
+
+
+@st.cache_data(ttl=300)
+def get_partner_landing_visits(as_of: str = "") -> pd.DataFrame:
+    """
+    Unique landing-page users from GA4.
+
+    Total is lifetime unique users. Current and previous are unique users in
+    the 7 days ending as_of, and the 7 days before that. Path variants
+    /panvel, /panvel/, and /panvel.html count as one Panvel visit set.
+    Vale Saúde has no landing page.
+    """
+    from google.analytics.data_v1beta import BetaAnalyticsDataClient
+
+    opened = datetime.strptime(as_of, "%Y-%m-%d").date() if as_of else _sao_paulo_today()
+    current_end = opened
+    current_start = opened - timedelta(days=6)
+    previous_end = current_start - timedelta(days=1)
+    previous_start = previous_end - timedelta(days=6)
+
+    client = BetaAnalyticsDataClient(credentials=_ga4_credentials())
+    rows = []
+    for partner, paths in GA4_LANDING_PATHS.items():
+        rows.append({
+            "partner": partner,
+            "total_value": _ga4_unique_users(client, paths, "2020-01-01", current_end.isoformat()),
+            "current_value": _ga4_unique_users(
+                client, paths, current_start.isoformat(), current_end.isoformat()
+            ),
+            "previous_value": _ga4_unique_users(
+                client, paths, previous_start.isoformat(), previous_end.isoformat()
+            ),
+        })
+    return pd.DataFrame(rows)
 
 
 @st.cache_data(ttl=300)
@@ -5257,8 +5421,7 @@ if selected_section == "📊 Quick Insights":
                 return '<span style="color:#888;">0</span>'
             label = f"{rounded:+d}"
         color = "#00d4aa" if diff > 0 else "#ff6b6b"
-        arrow = "▲" if diff > 0 else "▼"
-        return f'<span style="color:{color};font-weight:600;">{arrow} {label}</span>'
+        return f'<span style="color:{color};font-weight:600;">{label}</span>'
 
     try:
         _partner_df = get_partner_weekly_metrics(exclude_internal, _partner_opened.isoformat())
@@ -5266,46 +5429,83 @@ if selected_section == "📊 Quick Insights":
         _partner_df = pd.DataFrame()
         st.warning(f"Could not load partnership metrics: {_partner_err}")
 
+    try:
+        _visit_df = get_partner_landing_visits(_partner_opened.isoformat())
+    except Exception as _visit_err:
+        _visit_df = pd.DataFrame()
+        st.warning(f"Could not load landing-page visits: {_visit_err}")
+
     if not _partner_df.empty:
         _partner_df = _partner_df.sort_values(["partner_order", "sort_order"])
-        _partner_cols = st.columns(3)
-        for _col, (_label, _rows) in zip(
-            _partner_cols,
-            _partner_df.groupby("partner", sort=False),
-        ):
-            _cell = "padding:8px 10px;border-bottom:1px solid #2a2a2a;"
-            _head = "padding:8px 10px;border-bottom:1px solid #444;color:#aaa;font-weight:500;"
-            _body = []
-            for _, _row in _rows.iterrows():
-                _curr = _fmt_partner_value(_row.get("current_value"), _row.get("value_type"))
-                _prev = _fmt_partner_value(_row.get("previous_value"), _row.get("value_type"))
-                _delta = _partner_delta_html(
-                    _row.get("current_value"),
-                    _row.get("previous_value"),
-                    _row.get("value_type"),
+        _partners = (
+            _partner_df[["partner", "partner_order"]]
+            .drop_duplicates()
+            .sort_values("partner_order")["partner"]
+            .tolist()
+        )
+        _metric_rows = ["Visited LP", "Joined", "Onboarded", "First Activity", "2+ activities", "DAU"]
+        _cell = "padding:8px 10px;border-bottom:1px solid #2a2a2a;"
+        _head = "padding:8px 10px;border-bottom:1px solid #444;color:#aaa;font-weight:500;"
+        _group = "padding:8px 10px;border-bottom:1px solid #444;text-align:center;font-weight:600;"
+        _partner_head = "".join(
+            f"<th colspan='2' style='{_group}'>{_label}</th>" for _label in _partners
+        )
+        _sub_head = "".join(
+            f"<th style='text-align:right;{_head}'>Total</th>"
+            f"<th style='text-align:right;{_head}'>vs. last 7D</th>"
+            for _ in _partners
+        )
+        _body = []
+        for _metric in _metric_rows:
+            _cells = [f"<td style='{_cell}'>{_metric}</td>"]
+            for _label in _partners:
+                if _metric == "Visited LP":
+                    _visit = (
+                        _visit_df[_visit_df["partner"] == _label]
+                        if not _visit_df.empty
+                        else pd.DataFrame()
+                    )
+                    if _visit.empty:
+                        _cells.append(f"<td style='{_cell}text-align:right;color:#888;'>—</td>")
+                        _cells.append(f"<td style='{_cell}text-align:right;color:#888;'>—</td>")
+                    else:
+                        _vrow = _visit.iloc[0]
+                        _cells.append(
+                            f"<td style='{_cell}text-align:right;'>"
+                            f"{_fmt_partner_value(_vrow.get('total_value'), 'count')}</td>"
+                        )
+                        _cells.append(
+                            f"<td style='{_cell}text-align:right;'>"
+                            f"{_partner_delta_html(_vrow.get('current_value'), _vrow.get('previous_value'), 'count')}</td>"
+                        )
+                    continue
+                _match = _partner_df[
+                    (_partner_df["partner"] == _label) & (_partner_df["metric"] == _metric)
+                ]
+                if _match.empty:
+                    _cells.append(f"<td style='{_cell}text-align:right;'>—</td>")
+                    _cells.append(f"<td style='{_cell}text-align:right;'>—</td>")
+                    continue
+                _row = _match.iloc[0]
+                _cells.append(
+                    f"<td style='{_cell}text-align:right;'>"
+                    f"{_fmt_partner_value(_row.get('total_value'), _row.get('value_type'))}</td>"
                 )
-                _body.append(
-                    "<tr>"
-                    f"<td style='{_cell}'>{_row['metric']}</td>"
-                    f"<td style='{_cell}text-align:right;'>{_curr}</td>"
-                    f"<td style='{_cell}text-align:right;'>{_prev}</td>"
-                    f"<td style='{_cell}text-align:right;'>{_delta}</td>"
-                    "</tr>"
+                _cells.append(
+                    f"<td style='{_cell}text-align:right;'>"
+                    f"{_partner_delta_html(_row.get('current_value'), _row.get('previous_value'), _row.get('value_type'))}</td>"
                 )
-            with _col:
-                st.markdown(f"**{_label}**")
-                st.markdown(
-                    "<table style='width:100%;border-collapse:collapse;margin:0 0 8px 0;'>"
-                    "<thead><tr>"
-                    f"<th style='text-align:left;{_head}'>Metric</th>"
-                    f"<th style='text-align:right;{_head}'>Last 7D</th>"
-                    f"<th style='text-align:right;{_head}'>Prior 7D</th>"
-                    f"<th style='text-align:right;{_head}'>Δ</th>"
-                    "</tr></thead>"
-                    f"<tbody>{''.join(_body)}</tbody>"
-                    "</table>",
-                    unsafe_allow_html=True,
-                )
+            _body.append("<tr>" + "".join(_cells) + "</tr>")
+        st.markdown(
+            "<table style='width:100%;border-collapse:collapse;margin:8px 0 4px 0;'>"
+            "<thead>"
+            f"<tr><th style='{_head}'></th>{_partner_head}</tr>"
+            f"<tr><th style='{_head}'></th>{_sub_head}</tr>"
+            "</thead>"
+            f"<tbody>{''.join(_body)}</tbody>"
+            "</table>",
+            unsafe_allow_html=True,
+        )
     else:
         st.info("No partnership data available yet.")
 
